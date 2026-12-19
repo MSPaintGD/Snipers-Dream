@@ -1,0 +1,430 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sniper Range</title>
+<meta name="claude:search" content="A WebXR shooting range for Meta Quest with a long rifle range, paper and steel targets, wind flags, a rack wall and controller-driven blocky hands. Walk with the thumbstick in VR or look around on desktop. Early base for a realistic VR sniper game.">
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#000;font-family:sans-serif}
+  #ui{position:fixed;left:0;right:0;top:0;bottom:0;display:flex;flex-direction:column;align-items:center;justify-content:center;pointer-events:none;color:#fff;text-shadow:0 1px 4px #000;text-align:center}
+  #enter{pointer-events:auto;font-size:28px;padding:18px 44px;border:0;border-radius:10px;background:#e8e8e8;color:#111;cursor:pointer}
+  #enter:disabled{opacity:.6}
+  #help{margin-top:18px;font-size:15px;line-height:1.5;max-width:560px}
+</style>
+</head>
+<body>
+<div id="ui">
+  <button id="enter" disabled>Checking VR...</button>
+  <div id="help">VR: left stick moves, right stick snap turns, trigger curls the index finger, grip curls the other fingers, face buttons or stick curl the thumb.<br>Desktop preview: drag to look, WASD to move.</div>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const T = THREE;
+
+/* ---------- tweakable constants ---------- */
+const HAND_OFFSET = new T.Vector3(0, 0, -0.02);   // shift hand relative to controller grip
+const HAND_TILT = 0.0;                             // rotate hands about x if they sit wrong
+const MOVE_SPEED = 3.0;
+const SNAP_ANGLE = Math.PI / 6;
+
+/* ---------- renderer / scene ---------- */
+const scene = new T.Scene();
+scene.fog = new T.Fog(0xbcd4e8, 150, 1100);
+const camera = new T.PerspectiveCamera(70, innerWidth / innerHeight, 0.05, 3000);
+camera.rotation.order = 'YXZ';
+camera.position.set(0, 1.7, 0);
+const renderer = new T.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(1);
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+if (renderer.xr.setFoveation) renderer.xr.setFoveation(1);
+document.body.appendChild(renderer.domElement);
+renderer.domElement.style.position = 'fixed';
+
+const rig = new T.Group();
+rig.position.set(0, 0, 1.4);
+scene.add(rig);
+rig.add(camera);
+
+scene.add(new T.HemisphereLight(0xdfeaff, 0x55663f, 0.85));
+const sun = new T.DirectionalLight(0xfff2d8, 0.9);
+sun.position.set(-60, 120, 40);
+scene.add(sun);
+
+/* ---------- helpers ---------- */
+const M = {};
+function mat(c) { return M[c] || (M[c] = new T.MeshLambertMaterial({ color: c })); }
+function box(w, h, d, c, x, y, z, p) {
+  const m = new T.Mesh(new T.BoxGeometry(w, h, d), mat(c));
+  m.position.set(x, y, z);
+  (p || scene).add(m);
+  return m;
+}
+function canvasTex(w, h, draw) {
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  draw(c.getContext('2d'), w, h);
+  const t = new T.CanvasTexture(c);
+  t.anisotropy = 4;
+  return t;
+}
+function label(text, w, h, x, y, z, bg, fg, ry, parent) {
+  const tex = canvasTex(256, Math.round(256 * h / w), (g, cw, ch) => {
+    g.fillStyle = bg; g.fillRect(0, 0, cw, ch);
+    g.strokeStyle = fg; g.lineWidth = 6; g.strokeRect(5, 5, cw - 10, ch - 10);
+    g.fillStyle = fg; g.font = 'bold ' + Math.round(ch * 0.5) + 'px sans-serif';
+    g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.fillText(text, cw / 2, ch / 2 + 3);
+  });
+  const m = new T.Mesh(new T.PlaneGeometry(w, h), new T.MeshBasicMaterial({ map: tex }));
+  m.position.set(x, y, z);
+  m.rotation.y = ry || 0;
+  (parent || scene).add(m);
+  return m;
+}
+
+/* ---------- sky ---------- */
+{
+  const tex = canvasTex(2, 256, (g, w, h) => {
+    const gr = g.createLinearGradient(0, 0, 0, h);
+    gr.addColorStop(0, '#4f86c6');
+    gr.addColorStop(0.55, '#9cc3e6');
+    gr.addColorStop(0.5, '#9cc3e6');
+    gr.addColorStop(1, '#bcd4e8');
+    g.fillStyle = gr; g.fillRect(0, 0, w, h);
+  });
+  const sky = new T.Mesh(new T.SphereGeometry(2000, 16, 12), new T.MeshBasicMaterial({ map: tex, side: T.BackSide, fog: false, depthWrite: false }));
+  scene.add(sky);
+}
+
+/* ---------- ground, lanes, berms ---------- */
+const ground = new T.Mesh(new T.PlaneGeometry(4000, 4000), mat(0x5f8a45));
+ground.rotation.x = -Math.PI / 2;
+scene.add(ground);
+
+const LANES = [-8, -4, 0, 4, 8];
+const RANGE_LEN = 470;
+LANES.forEach(x => {
+  const s = new T.Mesh(new T.PlaneGeometry(3.4, RANGE_LEN), mat(0x6f9c50));
+  s.rotation.x = -Math.PI / 2;
+  s.position.set(x, 0.02, -RANGE_LEN / 2 + 5);
+  scene.add(s);
+});
+
+// firing platform
+box(30, 0.12, 14, 0x9a9a96, 0, 0.06, 5);
+box(30, 0.03, 0.3, 0xffffff, 0, 0.13, -1.8);           // firing line stripe
+
+// covered booth
+box(31, 0.2, 11.5, 0x4a4f55, 0, 3.2, 4.25);
+[-14, -6, -2, 2, 6, 14].forEach(x => box(0.2, 3.2, 0.2, 0x33373c, x, 1.6, -1.4));
+[-14, 14].forEach(x => box(0.2, 3.2, 0.2, 0x33373c, x, 1.6, 10));
+
+// benches
+LANES.forEach(x => {
+  box(2.2, 0.06, 0.8, 0x8b6b4a, x, 0.95, 0, scene);
+  box(0.08, 0.95, 0.7, 0x33373c, x - 0.95, 0.475, 0);
+  box(0.08, 0.95, 0.7, 0x33373c, x + 0.95, 0.475, 0);
+  box(0.9, 0.12, 0.5, 0x2d2f33, x, 1.04, 0.1);       // rest block
+});
+
+// lane dividers
+[-6, -2, 2, 6].forEach(x => box(0.15, 1.2, 23.5, 0x8b6b4a, x, 0.6, -13.25));
+
+// berms
+const earth = 0x7a6648;
+box(5, 4, RANGE_LEN + 20, earth, -18, 2, -RANGE_LEN / 2);
+box(5, 4, RANGE_LEN + 20, earth, 18, 2, -RANGE_LEN / 2);
+box(44, 14, 10, earth, 0, 7, -RANGE_LEN - 5);
+box(44, 1, 10, 0x6a8f4a, 0, 14.5, -RANGE_LEN - 5);
+
+/* ---------- targets ---------- */
+function paperTex() {
+  return canvasTex(256, 256, (g, w, h) => {
+    g.fillStyle = '#efe9d6'; g.fillRect(0, 0, w, h);
+    const cols = ['#efe9d6', '#222'];
+    for (let i = 0; i < 6; i++) {
+      g.fillStyle = i < 3 ? '#efe9d6' : '#222';
+      g.beginPath(); g.arc(128, 128, 120 - i * 20, 0, Math.PI * 2); g.fill();
+      g.strokeStyle = i < 3 ? '#222' : '#efe9d6'; g.lineWidth = 2; g.stroke();
+    }
+    g.fillStyle = '#c0392b'; g.beginPath(); g.arc(128, 128, 8, 0, Math.PI * 2); g.fill();
+  });
+}
+const PAPER = paperTex();
+
+function frame(x, z, h) {
+  box(0.1, h, 0.1, 0x6b4f33, x - 0.5, h / 2, z);
+  box(0.1, h, 0.1, 0x6b4f33, x + 0.5, h / 2, z);
+  box(1.1, 0.1, 0.1, 0x6b4f33, x, h, z);
+}
+function paperTarget(x, z) {
+  frame(x, z, 1.9);
+  const b = new T.Mesh(new T.PlaneGeometry(0.6, 0.6), new T.MeshBasicMaterial({ map: PAPER }));
+  b.position.set(x, 1.4, z + 0.06);
+  scene.add(b);
+}
+function steelGong(x, z) {
+  frame(x, z, 1.9);
+  box(0.02, 0.45, 0.02, 0x222222, x - 0.2, 1.65, z + 0.02);
+  box(0.02, 0.45, 0.02, 0x222222, x + 0.2, 1.65, z + 0.02);
+  const g = new T.Mesh(new T.CylinderGeometry(0.25, 0.25, 0.03, 24), mat(0xc8402f));
+  g.rotation.x = Math.PI / 2;
+  g.position.set(x, 1.4, z + 0.06);
+  scene.add(g);
+  const c = new T.Mesh(new T.CylinderGeometry(0.1, 0.1, 0.034, 20), mat(0xf2f2f2));
+  c.rotation.x = Math.PI / 2;
+  c.position.set(x, 1.4, z + 0.06);
+  scene.add(c);
+}
+function distSign(x, z, d) {
+  box(0.08, 1.3, 0.08, 0x555555, x, 0.65, z);
+  label(d + ' m', 0.9, 0.45, x, 1.45, z + 0.05, '#f4f1e8', '#1a1a1a', 0);
+}
+LANES.forEach(x => {
+  [25, 50, 100].forEach(d => { paperTarget(x, -d); distSign(x + 1.5, -d, d); });
+  if (Math.abs(x) <= 4) [200, 300, 400].forEach(d => { steelGong(x, -d); distSign(x + 1.5, -d, d); });
+});
+
+/* ---------- wind flags ---------- */
+const flags = [];
+[-50, -150, -300].forEach(z => [-13, 13].forEach(x => {
+  box(0.08, 5, 0.08, 0xdddddd, x, 2.5, z);
+  const pivot = new T.Group();
+  pivot.position.set(x, 4.6, z);
+  const f = new T.Mesh(new T.PlaneGeometry(1.4, 0.7), new T.MeshLambertMaterial({ color: 0xe0452f, side: T.DoubleSide }));
+  f.position.x = 0.7;
+  pivot.add(f);
+  scene.add(pivot);
+  flags.push(pivot);
+}));
+
+/* ---------- scenery ---------- */
+let seed = 7;
+function rnd() { seed = (seed * 16807) % 2147483647; return seed / 2147483647; }
+for (let i = 0; i < 90; i++) {
+  const side = rnd() < 0.5 ? -1 : 1;
+  const x = side * (26 + rnd() * 80), z = 20 - rnd() * 420, s = 0.8 + rnd() * 1.2;
+  box(0.4 * s, 2.5 * s, 0.4 * s, 0x5a3f28, x, 1.25 * s, z);
+  const cone = new T.Mesh(new T.ConeGeometry(2 * s, 6 * s, 7), mat(0x2f5b34));
+  cone.position.set(x, 5 * s, z);
+  scene.add(cone);
+}
+for (let i = 0; i < 14; i++) {
+  const h = new T.Mesh(new T.SphereGeometry(1, 12, 8), mat(0x6e8f7a));
+  h.scale.set(160 + rnd() * 200, 50 + rnd() * 90, 120 + rnd() * 100);
+  h.position.set(-1000 + i * 150 + rnd() * 60, -10, -800 - rnd() * 200);
+  scene.add(h);
+}
+
+/* ---------- rack wall (snipers go here later) ---------- */
+box(16, 3.2, 0.3, 0x5a4b3c, 0, 1.6, 10.6);
+box(14, 2.4, 0.05, 0x8a6e4b, 0, 1.7, 10.4);
+[-3, 3].forEach((x, i) => {
+  box(1.7, 0.16, 0.03, 0x2a2a2a, x, 1.75, 10.36);              // rifle outline
+  box(0.1, 0.12, 0.22, 0x1e1e1e, x - 0.6, 1.72, 10.25);        // bracket
+  box(0.1, 0.12, 0.22, 0x1e1e1e, x + 0.6, 1.72, 10.25);        // bracket
+  label('SNIPER ' + (i + 1), 1.6, 0.4, x, 2.3, 10.34, '#222', '#e8e8e8', Math.PI);
+});
+
+/* ---------- hand model ---------- */
+function makeHand(side) {            // side: +1 right, -1 left
+  const g = new T.Group();
+  const skin = 0xd8a47f, dark = 0xb98560;
+  const model = new T.Group();       // offset and tilt live here
+  model.position.copy(HAND_OFFSET);
+  model.rotation.x = HAND_TILT;
+  g.add(model);
+
+  box(0.026, 0.085, 0.085, dark, 0, 0, 0, model);                    // square palm
+  box(0.03, 0.05, 0.04, dark, 0, 0, 0.0425 + 0.014 + 0.02, model);   // wrist, floating
+
+  const lens = [[0.042, 0.030], [0.046, 0.034], [0.042, 0.030], [0.033, 0.024]];
+  const ys = [0.032, 0.011, -0.011, -0.032];
+  const fingers = [];
+  ys.forEach((y, i) => {
+    const [l1, l2] = lens[i];
+    const p1 = new T.Group();
+    p1.position.set(0, y, -0.0425 - 0.014);                          // gap from palm
+    model.add(p1);
+    box(0.016, 0.0145, l1, skin, 0, 0, -l1 / 2, p1);
+    const p2 = new T.Group();
+    p2.position.z = -(l1 + 0.006);
+    p1.add(p2);
+    box(0.015, 0.0135, l2, skin, 0, 0, -l2 / 2, p2);
+    fingers.push([p1, p2]);
+  });
+
+  const t1 = new T.Group();
+  t1.position.set(-side * 0.004, 0.0425 + 0.013, -0.012);
+  model.add(t1);
+  box(0.018, 0.016, 0.036, skin, 0, 0, -0.018, t1);
+  const t2 = new T.Group();
+  t2.position.z = -0.042;
+  t1.add(t2);
+  box(0.016, 0.015, 0.028, skin, 0, 0, -0.014, t2);
+
+  function set(index, grip, thumb) {
+    fingers.forEach(([a, b], i) => {
+      const c = i === 0 ? index : grip;
+      a.rotation.y = side * c * 1.1;
+      b.rotation.y = side * c * 1.2;
+    });
+    t1.rotation.y = side * (0.35 + thumb * 0.5);
+    t2.rotation.y = side * thumb * 0.9;
+  }
+  set(0, 0, 0);
+  return { group: g, set };
+}
+
+/* ---------- hand display table ---------- */
+const display = new T.Group();
+display.position.set(3.2, 1.35, 5);
+scene.add(display);
+box(0.9, 1.0, 0.9, 0x3b3f46, 3.2, 0.5, 5);
+label('HAND MODELS', 1.0, 0.25, 3.2, 1.9, 5, '#222', '#e8e8e8', 0);
+const dispR = makeHand(1), dispL = makeHand(-1);
+dispR.group.position.x = 0.14;
+dispL.group.position.x = -0.14;
+display.add(dispR.group, dispL.group);
+
+/* ---------- VR controllers ---------- */
+const hands = {};
+for (let i = 0; i < 2; i++) {
+  const grip = renderer.xr.getControllerGrip(i);
+  rig.add(grip);
+  grip.addEventListener('connected', e => {
+    const hn = e.data.handedness;
+    if (hn !== 'left' && hn !== 'right') return;
+    const h = makeHand(hn === 'right' ? 1 : -1);
+    grip.add(h.group);
+    grip.userData.hand = h;
+    hands[hn] = h;
+  });
+  grip.addEventListener('disconnected', e => {
+    const h = grip.userData.hand;
+    if (h) { grip.remove(h.group); }
+    grip.userData.hand = null;
+    for (const k in hands) if (hands[k] === h) delete hands[k];
+  });
+}
+
+/* ---------- movement ---------- */
+const v1 = new T.Vector3(), v2 = new T.Vector3(), p0 = new T.Vector3();
+let turned = false;
+
+function snapTurn(dir) {
+  const xrCam = renderer.xr.getCamera(camera);
+  xrCam.getWorldPosition(p0);
+  const lp = rig.worldToLocal(p0.clone());
+  rig.rotation.y -= dir * SNAP_ANGLE;
+  rig.updateMatrixWorld(true);
+  const wp = lp.applyMatrix4(rig.matrixWorld);
+  rig.position.add(p0.sub(wp));
+}
+
+function moveRig(ax, ay, dt) {
+  const xrCam = renderer.xr.isPresenting ? renderer.xr.getCamera(camera) : camera;
+  xrCam.getWorldDirection(v1);
+  v1.y = 0;
+  if (v1.lengthSq() < 1e-6) return;
+  v1.normalize();
+  v2.set(-v1.z, 0, v1.x);
+  rig.position.addScaledVector(v1, -ay * MOVE_SPEED * dt);
+  rig.position.addScaledVector(v2, ax * MOVE_SPEED * dt);
+}
+
+function updateInput(dt) {
+  const s = renderer.xr.getSession();
+  if (!s) return;
+  for (const src of s.inputSources) {
+    const gp = src.gamepad;
+    if (!gp) continue;
+    const b = gp.buttons;
+    const hand = hands[src.handedness];
+    if (hand) {
+      const t = b[0] ? b[0].value : 0;
+      const q = b[1] ? b[1].value : 0;
+      let th = 0;
+      [3, 4, 5].forEach(i => { if (b[i] && (b[i].touched || b[i].pressed)) th = 1; });
+      hand.set(t, q, th);
+    }
+    const ax = gp.axes[2] || 0, ay = gp.axes[3] || 0;
+    if (src.handedness === 'left') {
+      if (Math.hypot(ax, ay) > 0.15) moveRig(ax, ay, dt);
+    } else if (src.handedness === 'right') {
+      if (Math.abs(ax) > 0.7) { if (!turned) { snapTurn(Math.sign(ax)); turned = true; } }
+      else if (Math.abs(ax) < 0.3) turned = false;
+    }
+  }
+}
+
+/* ---------- desktop preview ---------- */
+const keys = {};
+addEventListener('keydown', e => keys[e.code] = true);
+addEventListener('keyup', e => keys[e.code] = false);
+let drag = false, lx = 0, ly = 0;
+renderer.domElement.addEventListener('pointerdown', e => { drag = true; lx = e.clientX; ly = e.clientY; });
+addEventListener('pointerup', () => drag = false);
+addEventListener('pointermove', e => {
+  if (!drag || renderer.xr.isPresenting) return;
+  camera.rotation.y -= (e.clientX - lx) * 0.004;
+  camera.rotation.x = Math.max(-1.4, Math.min(1.4, camera.rotation.x - (e.clientY - ly) * 0.004));
+  lx = e.clientX; ly = e.clientY;
+});
+function desktopMove(dt) {
+  if (renderer.xr.isPresenting) return;
+  const f = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0);
+  const r = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0);
+  if (f || r) moveRig(r, -f, dt * 1.5);
+}
+
+/* ---------- VR button ---------- */
+const btn = document.getElementById('enter');
+const ui = document.getElementById('ui');
+if (navigator.xr) {
+  navigator.xr.isSessionSupported('immersive-vr').then(ok => {
+    btn.textContent = ok ? 'Enter VR' : 'VR not available (desktop preview)';
+    btn.disabled = !ok;
+  }).catch(() => { btn.textContent = 'VR check failed (desktop preview)'; });
+} else {
+  btn.textContent = 'WebXR not available (desktop preview)';
+}
+btn.onclick = async () => {
+  try {
+    const s = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'bounded-floor'] });
+    await renderer.xr.setSession(s);
+  } catch (err) { btn.textContent = 'Could not start VR'; }
+};
+renderer.xr.addEventListener('sessionstart', () => { ui.style.display = 'none'; });
+renderer.xr.addEventListener('sessionend', () => {
+  ui.style.display = 'flex';
+  camera.position.set(0, 1.7, 0);
+  camera.rotation.set(0, 0, 0);
+});
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+/* ---------- loop ---------- */
+const clock = new T.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const t = clock.elapsedTime;
+  flags.forEach((f, i) => { f.rotation.y = -0.25 + Math.sin(t * 2.2 + i) * 0.25; f.rotation.z = Math.sin(t * 3 + i) * 0.06; });
+  display.rotation.y = t * 0.5;
+  const c = 0.5 + 0.5 * Math.sin(t * 1.2);
+  dispR.set(c, c, c * 0.8);
+  dispL.set(c, c, c * 0.8);
+  updateInput(dt);
+  desktopMove(dt);
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
